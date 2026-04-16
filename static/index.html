@@ -1012,23 +1012,78 @@ async function startRecording() {
   if (!isConnected) { toast('Connect first', 'err'); return; }
   if (audioCtx && audioCtx.state === 'suspended') await audioCtx.resume();
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+    // ── 1. Request mic with all browser-level noise processing enabled ──────
+    const stream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        noiseSuppression:  true,   // browser's built-in NS
+        echoCancellation:  true,   // removes speaker echo
+        autoGainControl:   true,   // normalises mic level
+        channelCount:      1,      // mono — no stereo overhead
+        sampleRate:        SAMPLE_RATE,
+      },
+      video: false,
+    });
+
     isRecording = true;
     $btnMic.classList.add('on', 'rec-chip');
     $micDot.classList.add('blink');
     $micLabel.textContent = 'Recording…';
-    const inputSrc = audioCtx.createMediaStreamSource(stream);
-    analyserNode = audioCtx.createAnalyser(); analyserNode.fftSize = 256;
-    inputSrc.connect(analyserNode);
+
+    // ── 2. Build a lightweight Web Audio filter chain ────────────────────────
+    //   Raw mic → [HPF 80 Hz] → [LPF 8 kHz] → analyser
+    //                                         ↓
+    //                                   MediaStreamDest → MediaRecorder
+    //
+    // High-pass @ 80 Hz  : kills low-frequency rumble, AC hum, desk vibrations
+    // Low-pass  @ 8 kHz  : attenuates high-frequency hiss, fan noise, RF noise
+    // (Human speech sits comfortably between ~85 Hz and ~8 kHz)
+
+    const rawSrc = audioCtx.createMediaStreamSource(stream);
+
+    const hpf = audioCtx.createBiquadFilter();
+    hpf.type            = 'highpass';
+    hpf.frequency.value = 80;   // Hz — remove sub-bass rumble
+    hpf.Q.value         = 0.7;  // gentle slope, no resonance peak
+
+    const lpf = audioCtx.createBiquadFilter();
+    lpf.type            = 'lowpass';
+    lpf.frequency.value = 8000; // Hz — remove high-frequency hiss
+    lpf.Q.value         = 0.7;
+
+    analyserNode = audioCtx.createAnalyser();
+    analyserNode.fftSize = 256;
+
+    // Destination node whose .stream can be handed to MediaRecorder
+    const filteredDest = audioCtx.createMediaStreamDestination();
+
+    // Wire: rawSrc → hpf → lpf → analyser → filteredDest
+    rawSrc.connect(hpf);
+    hpf.connect(lpf);
+    lpf.connect(analyserNode);
+    analyserNode.connect(filteredDest);
+
     animateVolume(); startWaveform();
-    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? 'audio/webm;codecs=opus' : 'audio/ogg;codecs=opus';
-    mediaRecorder = new MediaRecorder(stream, { mimeType: mime, audioBitsPerSecond: 32000 });
+
+    // ── 3. Record the *filtered* stream, not the raw mic stream ─────────────
+    const mime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+      ? 'audio/webm;codecs=opus'
+      : 'audio/ogg;codecs=opus';
+
+    mediaRecorder = new MediaRecorder(filteredDest.stream, {
+      mimeType:          mime,
+      audioBitsPerSecond: 32000,
+    });
+
     mediaRecorder.ondataavailable = async (ev) => {
       if (!ws || ws.readyState !== WebSocket.OPEN || ev.data.size === 0) return;
       const ab  = await ev.data.arrayBuffer();
       const msg = new Uint8Array(1 + ab.byteLength);
       msg[0] = 0x01; msg.set(new Uint8Array(ab), 1); ws.send(msg.buffer);
     };
+
+    // Keep a reference to the raw stream so stopRecording() can kill the tracks
+    mediaRecorder._rawStream = stream;
+
     mediaRecorder.start(80);
     toast('Mic on — speak now', 'ok');
   } catch (e) {
@@ -1046,7 +1101,12 @@ function stopRecording() {
   $micDot.classList.remove('blink');
   $micLabel.textContent = 'Microphone off';
   if (mediaRecorder && mediaRecorder.state !== 'inactive') {
-    mediaRecorder.stop(); mediaRecorder.stream.getTracks().forEach(t => t.stop());
+    mediaRecorder.stop();
+    // Stop both the filtered-dest tracks and the original raw mic tracks
+    mediaRecorder.stream.getTracks().forEach(t => t.stop());
+    if (mediaRecorder._rawStream) {
+      mediaRecorder._rawStream.getTracks().forEach(t => t.stop());
+    }
   }
   mediaRecorder = null;
   cancelAnimationFrame(volRafId); $volBar.style.width = '0%';
